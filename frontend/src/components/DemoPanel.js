@@ -1,4 +1,5 @@
-import { AlertTriangle, Camera, CircleDot, Hand, Radio, Wifi, WifiOff, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AlertTriangle, Camera, CircleDot, GripHorizontal, Hand, Radio, Wifi, WifiOff, X } from "lucide-react";
 import { DIMENSION_LABELS, STATES, STATE_NAMES, TONE } from "../config";
 
 function Bar({ label, value, threshold = 0.5 }) {
@@ -18,6 +19,85 @@ function Bar({ label, value, threshold = 0.5 }) {
   );
 }
 
+const POS_KEY = "affect-ui.demoPanelOffset";
+
+function loadOffset() {
+  try {
+    const v = JSON.parse(localStorage.getItem(POS_KEY));
+    if (v && Number.isFinite(v.x) && Number.isFinite(v.y)) return v;
+  } catch {
+    /* storage unavailable */
+  }
+  return { x: 0, y: 0 };
+}
+
+/**
+ * Drag the panel by its title bar. The offset is kept from its default corner
+ * (bottom-left), clamped so the panel stays on screen, and remembered in this browser.
+ * Double-click the title bar to put it back.
+ */
+function useDraggable() {
+  const ref = useRef(null);
+  const [offset, setOffset] = useState(loadOffset);
+  const drag = useRef(null);
+
+  const clamp = useCallback((x, y, start) => {
+    const el = ref.current;
+    if (!el) return { x, y };
+    // where the panel would be without any offset
+    const baseLeft = start.rect.left - start.offset.x;
+    const baseTop = start.rect.top - start.offset.y;
+    const minX = -baseLeft + 4;
+    const maxX = window.innerWidth - baseLeft - start.rect.width - 4;
+    const minY = -baseTop + 4;
+    const maxY = window.innerHeight - baseTop - 40; // keep the title bar reachable
+    return { x: Math.min(Math.max(x, minX), maxX), y: Math.min(Math.max(y, minY), maxY) };
+  }, []);
+
+  const onPointerDown = (e) => {
+    if (e.button !== 0 || e.target.closest("button")) return;
+    e.preventDefault();
+    drag.current = { px: e.clientX, py: e.clientY, offset, rect: ref.current.getBoundingClientRect() };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const onPointerMove = (e) => {
+    const d = drag.current;
+    if (!d) return;
+    setOffset(clamp(d.offset.x + e.clientX - d.px, d.offset.y + e.clientY - d.py, d));
+  };
+  const onPointerUp = (e) => {
+    if (!drag.current) return;
+    drag.current = null;
+    e.currentTarget.releasePointerCapture?.(e.pointerId);
+  };
+  const reset = () => setOffset({ x: 0, y: 0 });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(POS_KEY, JSON.stringify(offset));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [offset]);
+
+  // If the window shrinks, pull the panel back on screen
+  useEffect(() => {
+    const onResize = () => {
+      const el = ref.current;
+      if (!el) return;
+      setOffset((o) => clamp(o.x, o.y, { rect: el.getBoundingClientRect(), offset: o }));
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [clamp]);
+
+  return {
+    ref,
+    style: { translate: `${offset.x}px ${offset.y}px` },
+    handleProps: { onPointerDown, onPointerMove, onPointerUp, onPointerCancel: onPointerUp, onDoubleClick: reset },
+  };
+}
+
 /**
  * The demo control panel (Plan section D):
  *  - Manual: override buttons for each state (Option B, the reliable backup)
@@ -25,19 +105,29 @@ function Bar({ label, value, threshold = 0.5 }) {
  */
 export default function DemoPanel({
   open, onClose, controlMode, onControlMode, cognitiveState, onManualState,
-  backend, live, liveEnabled, onToggleLive, lastPrediction,
+  backend, live, liveEnabled, onToggleLive, onRecalibrate, lastPrediction,
 }) {
+  const draggable = useDraggable();
   if (!open) return null;
   const { online, wsConnected, health } = backend;
   const probs = lastPrediction?.smoothed && Object.keys(lastPrediction.smoothed).length ? lastPrediction.smoothed : lastPrediction?.probabilities;
 
   return (
     <section
+      ref={draggable.ref}
+      style={draggable.style}
       aria-label="Adaptation control panel"
       className="absolute bottom-4 left-4 z-30 w-[300px] animate-toast-in rounded-xl border border-shell-700 bg-shell-900/95 p-4 text-sm shadow-2xl shadow-black/50 backdrop-blur"
     >
-      <div className="mb-3 flex items-center justify-between">
-        <h2 className="font-semibold">Adaptation controls</h2>
+      <div
+        {...draggable.handleProps}
+        title="Drag to move · double-click to reset"
+        className="-mx-2 -mt-2 mb-3 flex cursor-grab touch-none select-none items-center justify-between rounded-md px-2 pt-2 active:cursor-grabbing"
+      >
+        <h2 className="flex items-center gap-1.5 font-semibold">
+          <GripHorizontal size={14} className="text-zinc-500" />
+          Adaptation controls
+        </h2>
         <button onClick={onClose} aria-label="Close controls" className="rounded p-1 text-zinc-400 hover:bg-shell-700 hover:text-white">
           <X size={14} />
         </button>
@@ -115,6 +205,24 @@ export default function DemoPanel({
           </button>
 
           {live.status === "starting" && <p className="text-[11px] text-zinc-400">Requesting camera and microphone…</p>}
+          {liveEnabled && lastPrediction?.calibration?.active && (
+            <div className="rounded-md bg-brand-600/15 px-3 py-2 text-[11px] text-brand-200 ring-1 ring-brand-500/30">
+              <p className="font-medium">Calibrating: keep a relaxed, neutral face</p>
+              <div className="mt-1.5 flex gap-1">
+                {Array.from({ length: lastPrediction.calibration.needed }, (_, i) => (
+                  <span key={i} className={`h-1 flex-1 rounded-full ${i < lastPrediction.calibration.done ? "bg-brand-300" : "bg-shell-700"}`} />
+                ))}
+              </div>
+            </div>
+          )}
+          {liveEnabled && lastPrediction?.calibration?.calibrated && !lastPrediction.calibration.active && (
+            <div className="flex items-center justify-between text-[11px] text-zinc-400">
+              <span>Calibrated to your resting face</span>
+              <button onClick={onRecalibrate} className="rounded px-1.5 py-0.5 text-brand-300 hover:bg-shell-700 hover:text-brand-200">
+                Recalibrate
+              </button>
+            </div>
+          )}
           {live.error && (
             <p className="flex items-start gap-1.5 text-[11px] text-rose-300">
               <AlertTriangle size={12} className="mt-0.5 shrink-0" /> {live.error}
@@ -133,7 +241,7 @@ export default function DemoPanel({
 
           <div className="space-y-2">
             {Object.entries(DIMENSION_LABELS).map(([dim, label]) => (
-              <Bar key={dim} label={label} value={probs?.[dim]} threshold={health?.switch?.enter_high ?? 0.5} />
+              <Bar key={dim} label={label} value={probs?.[dim]} threshold={health?.switch?.enter_high ?? 0.6} />
             ))}
           </div>
           <p className="text-[11px] text-zinc-500">

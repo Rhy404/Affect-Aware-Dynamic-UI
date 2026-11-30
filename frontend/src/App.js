@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { MoonStar, RotateCcw } from "lucide-react";
 
 import { NORMAL, STATES, STATE_NAMES, TONE } from "./config";
-import useBackend from "./hooks/useBackend";
+import useBackend, { postCalibrate } from "./hooks/useBackend";
 import useLiveInference from "./hooks/useLiveInference";
 import useMeetingSim from "./hooks/useMeetingSim";
 import useCameraPreview from "./hooks/useCameraPreview";
@@ -146,14 +146,22 @@ export default function App() {
     if (mode === "manual") setLiveEnabled(false);
   };
 
+  // Every live session starts from zero and first learns this person's resting face
+  const startCalibration = () => {
+    const zero = { mental_demand: 0, effort: 0, temporal_demand: 0 };
+    const needed = backend.health?.calibration?.needed ?? 4;
+    setLastPrediction({ source: "model", probabilities: zero, smoothed: zero, calibration: { active: true, done: 0, needed } });
+    applyState(NORMAL, controlModeRef.current === "auto" ? "model" : "manual");
+    postCalibrate().catch(() => {}); // backend offline: the panel already says so
+  };
+
   const toggleLive = () => {
-    setLiveEnabled((on) => {
-      if (!on) {
-        setCamOn(true);
-        setMicOn(true);
-      }
-      return !on;
-    });
+    if (!liveEnabled) {
+      startCalibration();
+      setCamOn(true);
+      setMicOn(true);
+    }
+    setLiveEnabled(!liveEnabled);
   };
 
   const openPanel = (tab) => {
@@ -273,6 +281,7 @@ export default function App() {
               live={live}
               liveEnabled={liveEnabled}
               onToggleLive={toggleLive}
+              onRecalibrate={startCalibration}
               lastPrediction={lastPrediction}
             />
           </main>

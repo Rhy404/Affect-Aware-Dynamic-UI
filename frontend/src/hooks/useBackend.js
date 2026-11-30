@@ -92,6 +92,20 @@ export default function useBackend(onState) {
   return { health, online, wsConnected };
 }
 
+/** Starts a personal baseline: the next live windows (neutral face) set this person's zero point. */
+export async function postCalibrate() {
+  const res = await fetch(`${API_BASE}/calibrate`, { method: "POST" });
+  if (!res.ok) throw new Error(`calibrate failed: ${res.status}`);
+  return res.json();
+}
+
+/** Clears the backend's prediction smoothing and returns to Normal Load. */
+export async function postReset() {
+  const res = await fetch(`${API_BASE}/reset`, { method: "POST" });
+  if (!res.ok) throw new Error(`reset failed: ${res.status}`);
+  return res.json();
+}
+
 export async function postSimulate(state) {
   const res = await fetch(`${API_BASE}/simulate`, {
     method: "POST",

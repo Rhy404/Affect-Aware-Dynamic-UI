@@ -115,6 +115,9 @@ def load_model_config(model_dir: Path | None = None) -> dict:
     cfg["apply_thresholds"] = bool(raw.get("apply_thresholds", False)) and bool(cfg["thresholds"])
     # When the UI switches: a target becomes High once its smoothed P(High) passes "enter_high",
     # and drops back only below "exit_high" (the gap stops the UI flickering).
+    cfg["calibration_windows"] = max(1, int(raw.get("calibration_windows", Calibration.windows)))
+    cfg["calibration_gain"] = min(max(float(raw.get("calibration_gain", Calibration.gain)), 0.5), 5.0)
+    cfg["calibration_rest_level"] = min(max(float(raw.get("calibration_rest_level", Calibration.rest_level)), 0.01), 0.99)
     cfg["enter_high"] = float(raw.get("enter_high", StateSmoother.enter))
     cfg["exit_high"] = float(raw.get("exit_high", min(StateSmoother.exit, cfg["enter_high"])))
     if cfg["exit_high"] > cfg["enter_high"]:
@@ -303,6 +306,53 @@ class StateSmoother:
         self.high.clear()
 
 
+# --------------------------------------------------------------------------- personal calibration
+
+def _logit(p: float) -> float:
+    p = min(max(p, 1e-6), 1 - 1e-6)
+    return math.log(p / (1 - p))
+
+
+@dataclass
+class Calibration:
+    """Per-person baseline. The first `windows` predictions of a live session (the user
+    keeps a relaxed, neutral face) are averaged in logit space; afterwards every
+    prediction is shifted so that this resting face reads `rest_level` (e.g. 25 %).
+    The model's ranking is unchanged; its zero point moves to this person, camera and
+    room, and `gain` (> 1) magnifies changes away from that resting face."""
+
+    windows: int = 4
+    rest_level: float = 0.25
+    gain: float = 2.0   # sensitivity: how strongly a change from the resting face shows on the bars
+    active: bool = False
+    samples: list = field(default_factory=list)
+    offset: dict | None = None
+
+    def start(self):
+        self.active, self.samples, self.offset = True, [], None
+
+    def clear(self):
+        self.active, self.samples, self.offset = False, [], None
+
+    def status(self) -> dict:
+        return {"active": self.active, "done": len(self.samples), "needed": self.windows,
+                "calibrated": self.offset is not None}
+
+    def process(self, probs: dict[str, float]) -> dict[str, float] | None:
+        """Returns calibrated probabilities, or None while the baseline is being collected."""
+        if self.active:
+            self.samples.append({t: _logit(p) for t, p in probs.items()})
+            if len(self.samples) < self.windows:
+                return None
+            self.offset = {t: float(np.mean([s[t] for s in self.samples if t in s])) for t in probs}
+            self.active = False
+        if self.offset is None:
+            return probs
+        rest = _logit(self.rest_level)
+        return {t: 1 / (1 + math.exp(-(self.gain * (_logit(p) - self.offset.get(t, 0.0)) + rest)))
+                for t, p in probs.items()}
+
+
 # --------------------------------------------------------------------------- engine
 
 class InferenceEngine:
@@ -313,6 +363,9 @@ class InferenceEngine:
         self.smoother = smoother or StateSmoother()
         self.config = config or {"input_format": "full", **FORMAT_DEFAULTS["full"],
                                  "thresholds": None, "apply_thresholds": False}
+        self.calibration = Calibration(windows=self.config.get("calibration_windows", Calibration.windows),
+                                       rest_level=self.config.get("calibration_rest_level", Calibration.rest_level),
+                                       gain=self.config.get("calibration_gain", Calibration.gain))
 
     @classmethod
     def from_env(cls) -> "InferenceEngine":
@@ -337,8 +390,16 @@ class InferenceEngine:
                 probs = apply_thresholds(probs, self.config["thresholds"])
         else:
             probs = self.predictor.predict()
+        calibrated = self.calibration.process(probs)
+        if calibrated is None:  # still collecting the resting-face baseline: UI stays in Normal
+            zero = {t: 0.0 for t in probs}
+            return {"cognitive_state": NORMAL, "trigger_focus_mode": False, "source": self.mode,
+                    "probabilities": zero, "smoothed": zero, "calibration": self.calibration.status(),
+                    "note": "Calibrating: keep a relaxed, neutral face", "timestamp": time.time()}
+        probs = calibrated
         state = self.smoother.update(probs)
         return {
+            "calibration": self.calibration.status(),
             "cognitive_state": state,
             "trigger_focus_mode": state_triggers_focus(state),
             "source": self.mode,

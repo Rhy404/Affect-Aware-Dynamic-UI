@@ -169,9 +169,8 @@ def _load_face_detector():
 _face_detector = _load_face_detector()
 
 
-def face_crop_rgb(frame_bgr: np.ndarray, size: int, interpolation: int = cv2.INTER_AREA) -> np.ndarray | None:
-    """Largest detected face, square-padded by 20 %, resized like Member 1's load_crops
-    (INTER_AREA to size x size, BGR -> RGB). None if no face is found."""
+def detect_face_box(frame_bgr: np.ndarray) -> tuple[int, int, int] | None:
+    """Largest detected face as a square (x0, y0, side), padded by 20 %. None if no face."""
     if _face_detector is None:
         return None
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
@@ -180,11 +179,31 @@ def face_crop_rgb(frame_bgr: np.ndarray, size: int, interpolation: int = cv2.INT
         return None
     x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
     cx, cy, side = x + w / 2, y + h / 2, int(max(w, h) * 1.2)
-    H, W = gray.shape
-    x0, y0 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
+    return int(max(0, cx - side / 2)), int(max(0, cy - side / 2)), side
+
+
+def crop_box(frame_bgr: np.ndarray, box: tuple[int, int, int], size: int,
+             interpolation: int = cv2.INTER_AREA) -> np.ndarray:
+    """Cut a face box out of a frame, resize to size x size, BGR -> RGB."""
+    x0, y0, side = box
+    H, W = frame_bgr.shape[:2]
     crop = frame_bgr[y0 : min(H, y0 + side), x0 : min(W, x0 + side)]
     crop = cv2.resize(crop, (size, size), interpolation=interpolation)
     return cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+
+
+def face_crop_rgb(frame_bgr: np.ndarray, size: int, interpolation: int = cv2.INTER_AREA) -> np.ndarray | None:
+    """Largest detected face, square-padded by 20 %, resized like Member 1's load_crops
+    (INTER_AREA to size x size, BGR -> RGB). None if no face is found."""
+    box = detect_face_box(frame_bgr)
+    return None if box is None else crop_box(frame_bgr, box, size, interpolation)
+
+
+# Where the face was last seen in live video. The frontal-face detector loses the face when
+# the head tilts or a hand covers part of it - exactly what a stressed person tends to do -
+# so for a short while those frames reuse the last known position instead of being dropped.
+_last_face = {"box": None, "time": 0.0}
+FACE_MEMORY_SECONDS = 10.0
 
 
 # --------------------------------------------------------------------------- window -> tensors
@@ -233,16 +252,30 @@ def compact_video_window(frames_bgr: list[np.ndarray], frames: int = 8, size: in
     """Webcam frames -> the compact-shard format (preprocessing/make_compact_shards.py +
     models/train_multimodal.py): `frames` frames picked evenly, RGB face crops resized
     bilinearly to size x size, x/255 then (x - 0.5) / 0.5. Shape (1, 3, frames, size, size).
-    A frame with no face stays black, as in video_window."""
+    A frame where the detector misses the face reuses the face box of the nearest frame in
+    the window (or the last box seen in the previous FACE_MEMORY_SECONDS); only if there is
+    none does it stay black, as in video_window."""
+    import time as _time
+
     picks = np.linspace(0, len(frames_bgr) - 1, frames).round().astype(int)
     clip = np.zeros((frames, size, size, 3), np.uint8)
     valid = np.zeros(frames, bool)
-    cache: dict[int, np.ndarray | None] = {}
+    boxes = {}
+    for i in dict.fromkeys(picks.tolist()):
+        boxes[i] = detect_face_box(frames_bgr[i])
+    found = [i for i, b in boxes.items() if b is not None]
+    now = _time.monotonic()
+    if found:
+        _last_face.update(box=boxes[found[-1]], time=now)
+    recent = _last_face["box"] if now - _last_face["time"] < FACE_MEMORY_SECONDS else None
     for j, i in enumerate(picks):
-        if i not in cache:
-            cache[i] = face_crop_rgb(frames_bgr[i], size, cv2.INTER_LINEAR)
-        if cache[i] is not None:
-            clip[j], valid[j] = cache[i], True
+        box = boxes[i]
+        if box is None and found:  # borrow the nearest frame in this window that has a face
+            box = boxes[min(found, key=lambda k: abs(k - i))]
+        if box is None:
+            box = recent             # or where the face was a moment ago
+        if box is not None:
+            clip[j], valid[j] = crop_box(frames_bgr[i], box, size, cv2.INTER_LINEAR), True
     video = (clip.astype(np.float32) / 255.0 - 0.5) / 0.5
     video = np.ascontiguousarray(np.transpose(video, (3, 0, 1, 2)))[None]  # (1,3,T,H,W)
     return video, float(valid.mean())

@@ -12,7 +12,8 @@ POST /predict-load    plan-compatible endpoint (no body); mock prediction
 POST /predict-live    raw webcam frames (JPEG) + mic audio (WAV) -> Member 1 tensors -> model
 POST /predict-window  one preprocessed window (.npz with video + audio), e.g. from ClipReader
 POST /simulate        manually force a state (demo backup; also works from curl/phone)
-POST /reset           clear prediction smoothing and return to Normal Load
+POST /calibrate       start a personal baseline (resting face) for the next live windows
+POST /reset           clear prediction smoothing and calibration, return to Normal Load
 WS   /ws              pushes every state change to connected UIs
 """
 
@@ -58,6 +59,7 @@ class StateResponse(BaseModel):
     skipped: bool = False                 # True if the window was not used (e.g. no face)
     note: str | None = None
     ground_truth: dict[str, int] | None = None  # only for /predict-window with labels
+    calibration: dict | None = None             # personal baseline status (see /calibrate)
 
 
 # --------------------------------------------------------------------------- live state + websockets
@@ -113,6 +115,8 @@ async def health():
                                                 "thresholds", "apply_thresholds")},
         # how the browser should capture one live window for this model
         "switch": {"enter_high": engine.smoother.enter, "exit_high": engine.smoother.exit},
+        "calibration": {**engine.calibration.status(), "rest_level": engine.calibration.rest_level,
+                        "gain": engine.calibration.gain},
         "live_window": {"seconds": engine.config["window_seconds"], "frames": engine.config["frames"]},
         "live_ready": engine.mode == "mock" or (engine.compact and not engine.config["uses_audio"]) or features.PRE.found,
         "states": ALL_STATES,
@@ -243,11 +247,27 @@ async def simulate(req: SimulateRequest):
     return result
 
 
+@app.post("/calibrate", response_model=StateResponse)
+async def calibrate():
+    """Start a personal baseline: the next few live windows (relaxed, neutral face) set
+    this person's zero point; the UI stays in Normal Load meanwhile. Also clears smoothing."""
+    engine.smoother.reset()
+    engine.calibration.start()
+    result = {**hub.current, "cognitive_state": NORMAL, "trigger_focus_mode": False, "source": "manual",
+              "probabilities": {}, "smoothed": {}, "face_fraction": None, "skipped": False,
+              "note": "Calibrating: keep a relaxed, neutral face", "ground_truth": None,
+              "calibration": engine.calibration.status(), "timestamp": time.time()}
+    await hub.publish(result)
+    return result
+
+
 @app.post("/reset", response_model=StateResponse)
 async def reset():
     engine.smoother.reset()
-    result = {**hub.current, "cognitive_state": NORMAL, "trigger_focus_mode": False,
-              "source": "manual", "smoothed": {}, "timestamp": time.time()}
+    engine.calibration.clear()
+    result = {**hub.current, "cognitive_state": NORMAL, "trigger_focus_mode": False, "source": "manual",
+              "probabilities": {}, "smoothed": {}, "face_fraction": None, "skipped": False, "note": None,
+              "ground_truth": None, "calibration": engine.calibration.status(), "timestamp": time.time()}
     await hub.publish(result)
     return result
 

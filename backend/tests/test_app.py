@@ -276,11 +276,12 @@ def test_compact_predict_live_needs_no_audio_or_member1_code(compact_client, mon
     monkeypatch.setattr(features.PRE, "found", False)  # compact video-only path must not need it
     seen = []
 
-    def fake_crop(frame, size, interpolation=None):
+    def fake_crop(frame, box, size, interpolation=None):
         seen.append(size)
         return np.full((size, size, 3), 128, np.uint8)
 
-    monkeypatch.setattr(features, "face_crop_rgb", fake_crop)
+    monkeypatch.setattr(features, "detect_face_box", lambda frame: (0, 0, 100))
+    monkeypatch.setattr(features, "crop_box", fake_crop)
     files = [("frames", (f"f{i}.jpg", _jpeg(i), "image/jpeg")) for i in range(16)]
     body = compact_client.post("/predict-live", files=files).json()
     assert body["source"] == "model" and body["face_fraction"] == 1.0 and not body["skipped"]
@@ -289,7 +290,8 @@ def test_compact_predict_live_needs_no_audio_or_member1_code(compact_client, mon
 
 def test_compact_video_window_matches_training_normalisation(monkeypatch):
     crops = iter(np.arange(8, dtype=np.uint8).reshape(8, 1, 1, 1) * np.ones((8, 64, 64, 3), np.uint8) * 30)
-    monkeypatch.setattr(features, "face_crop_rgb", lambda frame, size, interpolation=None: next(crops))
+    monkeypatch.setattr(features, "detect_face_box", lambda frame: (0, 0, 100))
+    monkeypatch.setattr(features, "crop_box", lambda frame, box, size, interpolation=None: next(crops))
     video, ff = features.compact_video_window([np.zeros((240, 320, 3), np.uint8)] * 16, 8, 64)
     assert video.shape == (1, 3, 8, 64, 64) and ff == 1.0
     expected = (np.arange(8) * 30 / 255.0 - 0.5) / 0.5  # x/255 then (x - 0.5) / 0.5, frame by frame
@@ -342,3 +344,57 @@ def test_switch_point_defaults_to_50_percent_and_is_configurable(tmp_path):
 
 def test_health_reports_switch_point(mock_client):
     assert mock_client.get("/health").json()["switch"]["enter_high"] == 0.5
+
+
+def test_calibration_makes_the_resting_face_read_low():
+    from backend.inference import Calibration
+    c = Calibration(windows=3, rest_level=0.25, gain=1.0)
+    c.start()
+    rest = {"mental_demand": 0.8, "effort": 0.6, "temporal_demand": 0.1}
+    assert c.process(rest) is None and c.process(rest) is None
+    out = c.process(rest)  # third window completes the baseline
+    assert all(abs(v - 0.25) < 1e-6 for v in out.values())
+    stressed = c.process({"mental_demand": 0.97, "effort": 0.6, "temporal_demand": 0.1})
+    assert stressed["mental_demand"] > 0.6 and abs(stressed["effort"] - 0.25) < 1e-6
+    c.clear()
+    assert c.process(rest) == rest
+
+
+def test_calibrate_endpoint_holds_normal_until_baseline_is_ready(mock_client):
+    body = mock_client.post("/calibrate").json()
+    assert body["calibration"]["active"] and body["cognitive_state"] == NORMAL
+    needed = body["calibration"]["needed"]
+    for _ in range(needed - 1):
+        r = mock_client.post("/predict-load").json()
+        assert r["cognitive_state"] == NORMAL and r["calibration"]["active"]
+        assert set(r["probabilities"].values()) == {0.0}
+    r = mock_client.post("/predict-load").json()
+    assert r["calibration"]["calibrated"] and not r["calibration"]["active"]
+    assert mock_client.post("/reset").json()["calibration"]["calibrated"] is False
+
+
+def test_compact_window_keeps_face_when_detector_misses_some_frames(monkeypatch):
+    features._last_face.update(box=None, time=0.0)
+    frames = [np.full((240, 320, 3), i, np.uint8) for i in range(16)]
+    hits = {0, 15}  # the detector only finds the face in the first and last frame (head tilted between)
+    monkeypatch.setattr(features, "detect_face_box", lambda f: (10, 10, 100) if int(f[0, 0, 0]) in hits else None)
+    _, ff = features.compact_video_window(frames, 8, 64)
+    assert ff == 1.0
+    # next window: no face found at all, but one was seen a moment ago -> still used
+    monkeypatch.setattr(features, "detect_face_box", lambda f: None)
+    _, ff = features.compact_video_window(frames, 8, 64)
+    assert ff == 1.0
+    features._last_face.update(box=None, time=0.0)
+    _, ff = features.compact_video_window(frames, 8, 64)
+    assert ff == 0.0
+
+
+def test_calibration_gain_magnifies_changes_from_rest():
+    from backend.inference import Calibration
+    outs = {}
+    for g in (1.0, 2.0):
+        c = Calibration(windows=1, rest_level=0.25, gain=g)
+        c.start()
+        c.process({"mental_demand": 0.5})
+        outs[g] = c.process({"mental_demand": 0.7})["mental_demand"]
+    assert 0.25 < outs[1.0] < outs[2.0]

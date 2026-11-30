@@ -13,8 +13,12 @@ AffectAwareFusionModel, video only, ~309k parameters):
   2. Photometric augmentation during training: random brightness, contrast, gamma and
      colour shifts, plus horizontal flips and small shifts, applied the same way to all
      frames of a clip.
-  3. Class weights (pos_weight) for the unbalanced labels, the best epoch chosen on the
-     validation subjects, and decision thresholds tuned on validation.
+  3. Class balance: about 70 % of the training clips are labelled High, so by default
+     (--balance sampler) Low clips are drawn more often, making every batch roughly 50/50
+     for each target. --balance weights uses pos_weight in the loss instead, --balance none
+     trains on the raw mix. The best epoch is chosen on the validation subjects by balanced
+     accuracy, and each decision threshold is the one with the best balanced accuracy
+     (equal weight to recognising High and Low), not F1 of High, which favours saying High.
   4. A brightness test at the end: the same validation clips at 50 %, 100 % and 150 %
      brightness, for the old model and the new one (a table for the report).
 
@@ -49,7 +53,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -200,20 +204,52 @@ def balanced_acc(y, p):
     return float((r1 + r0) / 2)
 
 
+def balanced_sampler(labels, iters: int = 50):
+    """One weight per clip so that, for every target, High and Low clips are drawn about
+    equally often. Iterative proportional fitting ("raking"): repeatedly rescale the High
+    and Low clips of each target so each gets half of the total weight."""
+    lab = labels.numpy()
+    w = np.ones(len(lab))
+    for _ in range(iters):
+        for j in range(lab.shape[1]):
+            m = lab[:, j] >= 0
+            hi, lo = m & (lab[:, j] == 1), m & (lab[:, j] == 0)
+            if not hi.any() or not lo.any():
+                continue
+            total = w[m].sum()
+            w[hi] *= 0.5 * total / w[hi].sum()
+            w[lo] *= 0.5 * total / w[lo].sum()
+        w = np.clip(w / w.mean(), 0.05, 20.0)  # no single clip dominates
+    # what one epoch will look like
+    for j, name in enumerate(NAMES):
+        m = lab[:, j] >= 0
+        if m.any():
+            share = (w[m] * (lab[m, j] == 1)).sum() / w[m].sum()
+            print(f"  {name:16s} share of High in sampled batches: {share:.0%} (raw {np.mean(lab[m, j] == 1):.0%})")
+    return WeightedRandomSampler(torch.as_tensor(w, dtype=torch.double), num_samples=len(lab), replacement=True)
+
+
+MIN_PER_CLASS = 10  # fewer validation clips than this in a class -> keep the neutral threshold 0.5
+
+
 def evaluate(probs, labels, ths=None):
-    """Tunes a threshold per target (max F1) unless given; returns per-target metrics."""
+    """Tunes a threshold per target (best balanced accuracy) unless given; returns metrics."""
     labels = labels.numpy() if torch.is_tensor(labels) else labels
     res, used = [], []
     for j in range(3):
         m = labels[:, j] >= 0
         y, pr = labels[m, j], probs[m, j]
         if ths is None:
-            grid = np.unique(np.quantile(pr, np.linspace(0.02, 0.98, 49))) if len(pr) else [0.5]
-            t = max(grid, key=lambda t: (f1(y, (pr >= t).astype(int)) + balanced_acc(y, (pr >= t).astype(int))))
+            if min((y == 1).sum(), (y == 0).sum()) < MIN_PER_CLASS:
+                t = 0.5  # validation cannot tell us anything for this target
+            else:
+                grid = np.unique(np.quantile(pr, np.linspace(0.02, 0.98, 49)))
+                t = max(grid, key=lambda t: balanced_acc(y, (pr >= t).astype(int)))
         else:
             t = ths[j]
         p = (pr >= t).astype(int)
         res.append(dict(thr=float(t), acc=float((p == y).mean()) if len(y) else 0.0,
+                        pred_high=float(p.mean()) if len(y) else 0.0, true_high=float(y.mean()) if len(y) else 0.0,
                         bal_acc=balanced_acc(y, p), f1=f1(y, p), n=int(m.sum())))
         used.append(float(t))
     return res, used
@@ -242,6 +278,8 @@ def main(argv=None):
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=None, help="default 3e-4 when fine-tuning, 1e-3 from scratch")
+    ap.add_argument("--balance", choices=["sampler", "weights", "none"], default="sampler",
+                    help="how to handle the High-heavy labels (default: balanced sampling)")
     ap.add_argument("--patience", type=int, default=4, help="stop after this many epochs without improvement")
     ap.add_argument("--max-clips", type=int, default=0, help="limit clips per split for a quick try")
     ap.add_argument("--init", default="", help="start from these weights, e.g. results_fusion/best_fusion.pt")
@@ -278,8 +316,16 @@ def main(argv=None):
     if tuple(tr_v.shape[1:3]) != (3, 8):
         print("WARNING: expected clips of 3 channels x 8 frames (compact shards)")
 
-    print("class weights (train labels):")
+    print("train labels:")
     pw = pos_weights(tr_y).to(device)
+    print("validation labels:")
+    pos_weights(va_y)
+    if args.balance != "weights":
+        pw = torch.ones(3, device=device)
+    sampler = None
+    if args.balance == "sampler":
+        print("balanced sampling:")
+        sampler = balanced_sampler(tr_y)
 
     def load_weights(path):
         ck = torch.load(path, map_location="cpu", weights_only=False)
@@ -321,7 +367,8 @@ def main(argv=None):
     print("parameters:", sum(p.numel() for p in model.parameters()))
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-3)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs))
-    loader = DataLoader(Clips(tr_v, tr_y, augment=True), batch_size=args.batch_size, shuffle=True, num_workers=0)
+    loader = DataLoader(Clips(tr_v, tr_y, augment=True), batch_size=args.batch_size,
+                        shuffle=sampler is None, sampler=sampler, num_workers=0)
 
     if old is not None:
         res, _ = evaluate(predict(Plain(old), va_v), va_y)
@@ -362,7 +409,8 @@ def main(argv=None):
     res, _ = evaluate(probs, va_y, best_ths)
     print("\n================ NEW MODEL on validation subjects ================")
     for n, r in zip(NAMES, res):
-        print(f"{n:16s} thr {r['thr']:.2f}  acc {r['acc']:.3f}  balanced acc {r['bal_acc']:.3f}  F1 {r['f1']:.3f}  (n={r['n']})")
+        print(f"{n:16s} thr {r['thr']:.2f}  acc {r['acc']:.3f}  balanced acc {r['bal_acc']:.3f}  F1 {r['f1']:.3f}  "
+              f"predicted High {r['pred_high']:.0%} (truly High {r['true_high']:.0%}, n={r['n']})")
     print("(balanced accuracy: 0.5 = guessing; thresholds tuned on validation, so slightly optimistic)")
 
     models = {"new": model}
