@@ -159,6 +159,30 @@ A plain `state_dict` (`backend/multimodal_model_checkpoint.pth`) also works, if 
 
 > Model files (`.pt`, `.pt2`, `.pth`) are git-ignored. Share them through Google Drive.
 
+### Using a model trained on the compact shards
+Models trained by `models/train_multimodal.py` on the compact shards (`preprocessing/make_compact_shards.py`: 8 RGB face-crop frames at 64 × 64, normalised as `x/255` then `(x − 0.5) / 0.5`, video only) work too. `backend/multimodal_model.json` tells the backend which format the model expects:
+
+```json
+{"input_format": "compact", "uses_audio": false,
+ "thresholds": {"mental_demand": 0.24, "effort": 0.28, "temporal_demand": 0.05},
+ "apply_thresholds": false}
+```
+
+The backend then crops each live webcam frame to the face, resizes it to 64 × 64 and normalises it the same way. The browser spreads the 8 frames over about 6.7 s (the average AVCAffe clip length), as the shards do; `/health` → `live_window` tells it so. Set `"apply_thresholds": true` to shift each P(High) so that the tuned threshold maps to 0.5. Without this file the backend assumes Member 1's full format.
+
+To export a checkpoint saved by `models/train_multimodal.py` (`results_fusion/best_fusion.pt`) for the backend:
+
+```python
+import sys, torch
+sys.path.insert(0, ".")
+from models.fusion_model import AffectAwareFusionModel
+ckpt = torch.load("results_fusion/best_fusion.pt", map_location="cpu", weights_only=False)
+model = AffectAwareFusionModel(use_audio=ckpt.get("use_audio", False))
+model.load_state_dict(ckpt["state_dict"])
+model.eval()
+torch.jit.trace(model, (torch.zeros(1, 3, 8, 64, 64), torch.zeros(1, 1, 80, 200))).save("backend/multimodal_model.pt")
+```
+
 ---
 
 ## Model comparison (filled in by Member 3)

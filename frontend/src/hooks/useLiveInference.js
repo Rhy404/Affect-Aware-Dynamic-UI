@@ -7,8 +7,12 @@ const TARGET_SR = 16000;
  * Live sensing (Plan section D, Option A).
  * While `enabled`, captures the webcam + microphone and every LIVE_INTERVAL_MS
  * sends the latest window (JPEG frames + 16 kHz WAV) to POST /predict-live.
+ * `windowSpec` = {seconds, frames} from the backend's /health (live_window): how much
+ * time one window spans and how many frames it holds, to match what the model was trained on.
  */
-export default function useLiveInference(enabled, onResult) {
+export default function useLiveInference(enabled, onResult, windowSpec) {
+  const windowSeconds = windowSpec?.seconds || AUDIO_WINDOW_SECONDS;
+  const framesPerWindow = windowSpec?.frames || FRAMES_PER_WINDOW;
   const [status, setStatus] = useState("idle"); // idle | starting | running | error
   const [error, setError] = useState(null);
   const [stream, setStream] = useState(null);
@@ -61,7 +65,7 @@ export default function useLiveInference(enabled, onResult) {
       audioCtx = new AudioCtx();
       const source = audioCtx.createMediaStreamSource(media);
       processor = audioCtx.createScriptProcessor(4096, 1, 1);
-      const maxSamples = audioCtx.sampleRate * AUDIO_WINDOW_SECONDS;
+      const maxSamples = audioCtx.sampleRate * AUDIO_WINDOW_SECONDS; // audio models use 2 s windows
       processor.onaudioprocess = (e) => {
         audioChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
         let total = audioChunks.reduce((n, c) => n + c.length, 0);
@@ -74,14 +78,14 @@ export default function useLiveInference(enabled, onResult) {
       silent.connect(audioCtx.destination);
 
       // Video: grab frames evenly across the window
-      const frameEvery = (AUDIO_WINDOW_SECONDS * 1000) / FRAMES_PER_WINDOW;
+      const frameEvery = (windowSeconds * 1000) / framesPerWindow;
       frameTimer = setInterval(() => {
         if (video.readyState < 2) return;
         ctx2d.drawImage(video, 0, 0, canvas.width, canvas.height);
         canvas.toBlob((b) => {
           if (!b) return;
           frames.push(b);
-          if (frames.length > FRAMES_PER_WINDOW) frames.shift();
+          if (frames.length > framesPerWindow) frames.shift();
         }, "image/jpeg", 0.85);
       }, frameEvery);
 
@@ -125,9 +129,9 @@ export default function useLiveInference(enabled, onResult) {
       media?.getTracks().forEach((t) => t.stop());
       setStream(null);
     };
-  }, [enabled]);
+  }, [enabled, windowSeconds, framesPerWindow]);
 
-  return { status, error, stream, lastResult, latencyMs };
+  return { status, error, stream, lastResult, latencyMs, windowSeconds, framesPerWindow };
 }
 
 // ---------------------------------------------------------------- audio helpers

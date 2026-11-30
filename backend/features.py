@@ -169,7 +169,7 @@ def _load_face_detector():
 _face_detector = _load_face_detector()
 
 
-def face_crop_rgb(frame_bgr: np.ndarray, size: int) -> np.ndarray | None:
+def face_crop_rgb(frame_bgr: np.ndarray, size: int, interpolation: int = cv2.INTER_AREA) -> np.ndarray | None:
     """Largest detected face, square-padded by 20 %, resized like Member 1's load_crops
     (INTER_AREA to size x size, BGR -> RGB). None if no face is found."""
     if _face_detector is None:
@@ -183,7 +183,7 @@ def face_crop_rgb(frame_bgr: np.ndarray, size: int) -> np.ndarray | None:
     H, W = gray.shape
     x0, y0 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
     crop = frame_bgr[y0 : min(H, y0 + side), x0 : min(W, x0 + side)]
-    crop = cv2.resize(crop, (size, size), interpolation=cv2.INTER_AREA)
+    crop = cv2.resize(crop, (size, size), interpolation=interpolation)
     return cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
 
 
@@ -225,3 +225,29 @@ def audio_window(waveform: np.ndarray, sample_rate: int) -> np.ndarray:
     mel = PRE.audio.log_mel(wave_)[:, : PRE.mel_frames]  # (80, 200), exactly his windows()
     mel = (mel - PRE.a_mean) / PRE.a_std
     return mel[None, None].astype(np.float32)  # (1,1,80,200)
+
+
+# --------------------------------------------------------------------------- compact shards format
+
+def compact_video_window(frames_bgr: list[np.ndarray], frames: int = 8, size: int = 64) -> tuple[np.ndarray, float]:
+    """Webcam frames -> the compact-shard format (preprocessing/make_compact_shards.py +
+    models/train_multimodal.py): `frames` frames picked evenly, RGB face crops resized
+    bilinearly to size x size, x/255 then (x - 0.5) / 0.5. Shape (1, 3, frames, size, size).
+    A frame with no face stays black, as in video_window."""
+    picks = np.linspace(0, len(frames_bgr) - 1, frames).round().astype(int)
+    clip = np.zeros((frames, size, size, 3), np.uint8)
+    valid = np.zeros(frames, bool)
+    cache: dict[int, np.ndarray | None] = {}
+    for j, i in enumerate(picks):
+        if i not in cache:
+            cache[i] = face_crop_rgb(frames_bgr[i], size, cv2.INTER_LINEAR)
+        if cache[i] is not None:
+            clip[j], valid[j] = cache[i], True
+    video = (clip.astype(np.float32) / 255.0 - 0.5) / 0.5
+    video = np.ascontiguousarray(np.transpose(video, (3, 0, 1, 2)))[None]  # (1,3,T,H,W)
+    return video, float(valid.mean())
+
+
+def silent_audio() -> np.ndarray:
+    """Placeholder audio for video-only models (the model ignores it)."""
+    return np.zeros((1, 1, 80, 200), np.float32)

@@ -91,11 +91,15 @@ export default function App() {
   );
 
   // ---- live sensing (Option A) -----------------------------------------------
-  const live = useLiveInference(liveEnabled && !left, (result) => {
-    setLastPrediction(result);
-    // The WebSocket normally delivers this too; apply directly only if it is down.
-    if (controlModeRef.current === "auto" && !backend.wsConnected) applyState(result.cognitive_state, result.source);
-  });
+  const live = useLiveInference(
+    liveEnabled && !left,
+    (result) => {
+      setLastPrediction(result);
+      // The WebSocket normally delivers this too; apply directly only if it is down.
+      if (controlModeRef.current === "auto" && !backend.wsConnected) applyState(result.cognitive_state, result.source);
+    },
+    backend.health?.live_window
+  );
   const previewStream = useCameraPreview(camOn && !liveEnabled && !left);
   const selfStream = liveEnabled ? live.stream : previewStream;
 

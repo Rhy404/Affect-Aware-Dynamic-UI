@@ -1,0 +1,12 @@
+{
+  "input_format": "compact",
+  "uses_audio": false,
+  "thresholds": {
+    "mental_demand": 0.24,
+    "effort": 0.28,
+    "temporal_demand": 0.05
+  },
+  "apply_thresholds": false,
+  "enter_high": 0.5,
+  "exit_high": 0.4
+}

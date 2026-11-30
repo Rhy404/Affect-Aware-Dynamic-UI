@@ -1,8 +1,9 @@
 import { AlertTriangle, Camera, CircleDot, Hand, Radio, Wifi, WifiOff, X } from "lucide-react";
 import { DIMENSION_LABELS, STATES, STATE_NAMES, TONE } from "../config";
 
-function Bar({ label, value, tone = "brand" }) {
+function Bar({ label, value, threshold = 0.5 }) {
   const pct = Math.round((value ?? 0) * 100);
+  const line = Math.round(threshold * 100);
   return (
     <div>
       <div className="mb-0.5 flex justify-between text-[11px] text-zinc-400">
@@ -10,8 +11,8 @@ function Bar({ label, value, tone = "brand" }) {
         <span className="tabular-nums">{value == null ? "–" : `${pct}%`}</span>
       </div>
       <div className="relative h-1.5 overflow-hidden rounded-full bg-shell-700">
-        <div className={`h-full rounded-full transition-all duration-500 ${pct > 60 ? "bg-rose-400" : pct > 40 ? "bg-amber-400" : "bg-emerald-400"}`} style={{ width: `${pct}%` }} />
-        <span className="absolute inset-y-0 left-[60%] w-px bg-zinc-400/60" title="High threshold (60%)" />
+        <div className={`h-full rounded-full transition-all duration-500 ${pct > line ? "bg-rose-400" : pct > line - 15 ? "bg-amber-400" : "bg-emerald-400"}`} style={{ width: `${pct}%` }} />
+        <span className="absolute inset-y-0 w-px bg-zinc-400/60" style={{ left: `${line}%` }} title={`High threshold (${line}%)`} />
       </div>
     </div>
   );
@@ -50,7 +51,9 @@ export default function DemoPanel({
         </span>
         {online && (
           <span className={health?.mode === "model" ? "text-emerald-300" : "text-amber-300"}>
-            {health?.mode === "model" ? "Trained model loaded" : "Mock model (no trained model yet)"}
+            {health?.mode === "model"
+              ? `Trained model loaded${health?.input?.input_format === "compact" ? " (compact, video only)" : ""}`
+              : "Mock model (no trained model yet)"}
           </span>
         )}
         {online && <span className="text-zinc-500">WS {wsConnected ? "live" : "reconnecting"}</span>}
@@ -117,7 +120,7 @@ export default function DemoPanel({
               <AlertTriangle size={12} className="mt-0.5 shrink-0" /> {live.error}
             </p>
           )}
-          {health?.mode === "model" && health?.preprocessing && !health.preprocessing.found && (
+          {health?.mode === "model" && health?.live_ready === false && (
             <p className="flex items-start gap-1.5 text-[11px] text-amber-300">
               <AlertTriangle size={12} className="mt-0.5 shrink-0" /> Backend can't find Member 1's preprocessing code, so live sensing can't feed the model. Set AFFECT_PREPROCESSING_DIR.
             </p>
@@ -130,12 +133,12 @@ export default function DemoPanel({
 
           <div className="space-y-2">
             {Object.entries(DIMENSION_LABELS).map(([dim, label]) => (
-              <Bar key={dim} label={label} value={probs?.[dim]} />
+              <Bar key={dim} label={label} value={probs?.[dim]} threshold={health?.switch?.enter_high ?? 0.5} />
             ))}
           </div>
           <p className="text-[11px] text-zinc-500">
             {live.status === "running"
-              ? `Sending a 2 s window every 2.5 s${live.latencyMs != null ? ` · ${live.latencyMs} ms` : ""}${
+              ? `Sending ${live.framesPerWindow} frames over ${live.windowSeconds} s every 2.5 s${live.latencyMs != null ? ` · ${live.latencyMs} ms` : ""}${
                   live.lastResult?.skipped ? " · no face in frame, window skipped" : ""
                 }`
               : "Auto mode also follows states pushed to POST /simulate."}

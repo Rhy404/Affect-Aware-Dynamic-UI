@@ -30,12 +30,30 @@ Accepted outputs, in Member 1's label order (dataset.DEFAULT_TARGETS):
     a tuple/list of 3 heads, each (B, 2) or (B, 1)
 
 With no model file the server runs in MOCK mode so the UI can be demoed.
+
+INPUT FORMAT (backend/multimodal_model.json, optional, next to the model file)
+-----------------------------------------------------------------------------
+Describes what the model was trained on, so live webcam data is prepared the same way:
+
+    {"input_format": "full"}      Member 1's windows: video (3,16,112,112) + audio (1,80,200)
+                                  (the default when the file is missing)
+    {"input_format": "compact"}   compact shards (preprocessing/make_compact_shards.py):
+                                  video (3,8,64,64) RGB face crops, x/255 then (x - 0.5) / 0.5,
+                                  no audio (an all-zero audio tensor is passed and ignored)
+
+Optional keys: "frames", "size", "uses_audio", "window_seconds" (how much time the frames of
+one input should span; compact shards spread 8 frames over a whole ~6.7 s clip), and
+"thresholds" + "apply_thresholds": true to shift P(High) so that each tuned threshold maps
+to 0.5. The environment variable AFFECT_INPUT_FORMAT overrides "input_format".
+"enter_high" / "exit_high" (default 0.5 / 0.4) set when the UI switches a target to High and back.
 """
 
 from __future__ import annotations
 
 import importlib
+import json
 import logging
+import math
 import os
 import random
 import time
@@ -62,6 +80,61 @@ ALL_STATES = [NORMAL, "High Temporal Demand", "High Mental Demand", "High Effort
 
 def state_triggers_focus(state: str) -> bool:
     return state != NORMAL
+
+
+# --------------------------------------------------------------------------- input format
+
+FORMAT_DEFAULTS = {
+    "full": {"frames": 16, "size": 112, "uses_audio": True, "window_seconds": 2.0},
+    # AVCAffe: 108 h over 58,112 clips = about 6.7 s per clip; compact shards sample 8 frames across a clip
+    "compact": {"frames": 8, "size": 64, "uses_audio": False, "window_seconds": 6.7},
+}
+
+
+def load_model_config(model_dir: Path | None = None) -> dict:
+    model_dir = Path(model_dir or os.getenv("AFFECT_MODEL_DIR", BACKEND_DIR))
+    raw = {}
+    path = model_dir / "multimodal_model.json"
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text())
+        except ValueError as exc:
+            log.error("Ignoring %s: %s", path, exc)
+    fmt = os.getenv("AFFECT_INPUT_FORMAT") or raw.get("input_format", "full")
+    if fmt not in FORMAT_DEFAULTS:
+        log.error("Unknown input_format %r - using 'full'", fmt)
+        fmt = "full"
+    cfg = {"input_format": fmt, **FORMAT_DEFAULTS[fmt]}
+    for key in ("frames", "size", "window_seconds"):
+        if key in raw:
+            cfg[key] = type(cfg[key])(raw[key])
+    if "uses_audio" in raw:
+        cfg["uses_audio"] = bool(raw["uses_audio"])
+    th = raw.get("thresholds")
+    cfg["thresholds"] = {t: float(th[t]) for t in TARGET_ORDER if t in th} if isinstance(th, dict) else None
+    cfg["apply_thresholds"] = bool(raw.get("apply_thresholds", False)) and bool(cfg["thresholds"])
+    # When the UI switches: a target becomes High once its smoothed P(High) passes "enter_high",
+    # and drops back only below "exit_high" (the gap stops the UI flickering).
+    cfg["enter_high"] = float(raw.get("enter_high", StateSmoother.enter))
+    cfg["exit_high"] = float(raw.get("exit_high", min(StateSmoother.exit, cfg["enter_high"])))
+    if cfg["exit_high"] > cfg["enter_high"]:
+        log.error("exit_high is above enter_high - using exit_high = enter_high")
+        cfg["exit_high"] = cfg["enter_high"]
+    return cfg
+
+
+def apply_thresholds(probs: dict[str, float], thresholds: dict[str, float]) -> dict[str, float]:
+    """Shift each P(High) so that its tuned threshold lands on 0.5 (same ranking, new midpoint)."""
+    out = {}
+    for t, p in probs.items():
+        th = thresholds.get(t)
+        if th is None:
+            out[t] = p
+            continue
+        p_, th_ = min(max(p, 1e-6), 1 - 1e-6), min(max(th, 1e-6), 1 - 1e-6)
+        z = math.log(p_ / (1 - p_)) - math.log(th_ / (1 - th_))
+        out[t] = 1 / (1 + math.exp(-z))
+    return out
 
 
 # --------------------------------------------------------------------------- output decoding
@@ -144,19 +217,27 @@ def _load_model(model_dir: Path):
     """Returns (model, path) or (None, None). Raises with a readable message on a bad file."""
     import torch
 
+    def usable(path: Path) -> bool:
+        if not path.exists():
+            return False
+        if path.stat().st_size == 0:  # e.g. an empty placeholder committed to git
+            log.warning("Ignoring %s: the file is empty", path.name)
+            return False
+        return True
+
     exported = model_dir / "multimodal_model.pt2"  # torch.export format (newer PyTorch)
-    if exported.exists():
+    if usable(exported):
         model = torch.export.load(str(exported)).module()
         return model, exported
 
     scripted = model_dir / "multimodal_model.pt"
-    if scripted.exists():
+    if usable(scripted):
         model = torch.jit.load(str(scripted), map_location="cpu")
         model.eval()
         return model, scripted
 
     state_file = model_dir / "multimodal_model_checkpoint.pth"
-    if state_file.exists():
+    if usable(state_file):
         target = os.getenv("AFFECT_MODEL_CLASS")
         if not target:
             raise RuntimeError(
@@ -166,8 +247,11 @@ def _load_model(model_dir: Path):
         module_name, class_name = target.split(":")
         model = getattr(importlib.import_module(module_name), class_name)()
         state = torch.load(state_file, map_location="cpu", weights_only=True)
-        if isinstance(state, dict) and "model_state_dict" in state:
-            state = state["model_state_dict"]
+        if isinstance(state, dict):  # full training checkpoints wrap the weights
+            for key in ("model_state_dict", "state_dict"):
+                if isinstance(state.get(key), dict):
+                    state = state[key]
+                    break
         model.load_state_dict({k.removeprefix("module."): v for k, v in state.items()})
         model.eval()
         return model, state_file
@@ -199,7 +283,7 @@ class StateSmoother:
     per target, plus hysteresis (enter High above `enter`, leave below `exit`)."""
 
     alpha: float = 0.5
-    enter: float = 0.6
+    enter: float = 0.5
     exit: float = 0.4
     smoothed: dict[str, float] = field(default_factory=dict)
     high: dict[str, bool] = field(default_factory=dict)
@@ -222,14 +306,23 @@ class StateSmoother:
 # --------------------------------------------------------------------------- engine
 
 class InferenceEngine:
-    def __init__(self, predictor, load_error: str | None = None, smoother: StateSmoother | None = None):
+    def __init__(self, predictor, load_error: str | None = None, smoother: StateSmoother | None = None,
+                 config: dict | None = None):
         self.predictor = predictor
         self.load_error = load_error
         self.smoother = smoother or StateSmoother()
+        self.config = config or {"input_format": "full", **FORMAT_DEFAULTS["full"],
+                                 "thresholds": None, "apply_thresholds": False}
 
     @classmethod
     def from_env(cls) -> "InferenceEngine":
-        return cls(*build_predictor())
+        config = load_model_config()
+        smoother = StateSmoother(enter=config["enter_high"], exit=config["exit_high"])
+        return cls(*build_predictor(), smoother=smoother, config=config)
+
+    @property
+    def compact(self) -> bool:
+        return self.config["input_format"] == "compact"
 
     @property
     def mode(self) -> str:
@@ -240,6 +333,8 @@ class InferenceEngine:
             if video is None or audio is None:
                 raise ValueError("The trained model needs both a video and an audio window")
             probs = self.predictor.predict(video, audio)
+            if self.config.get("apply_thresholds"):
+                probs = apply_thresholds(probs, self.config["thresholds"])
         else:
             probs = self.predictor.predict()
         state = self.smoother.update(probs)

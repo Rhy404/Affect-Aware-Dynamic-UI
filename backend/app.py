@@ -109,7 +109,12 @@ async def health():
         "model_error": engine.load_error,
         "targets": list(TARGET_ORDER),
         "preprocessing": features.PRE.info(),
-        "live_ready": engine.mode == "mock" or features.PRE.found,
+        "input": {k: engine.config[k] for k in ("input_format", "frames", "size", "uses_audio",
+                                                "thresholds", "apply_thresholds")},
+        # how the browser should capture one live window for this model
+        "switch": {"enter_high": engine.smoother.enter, "exit_high": engine.smoother.exit},
+        "live_window": {"seconds": engine.config["window_seconds"], "frames": engine.config["frames"]},
+        "live_ready": engine.mode == "mock" or (engine.compact and not engine.config["uses_audio"]) or features.PRE.found,
         "states": ALL_STATES,
         "connected_clients": len(hub.clients),
     }
@@ -143,6 +148,28 @@ async def predict_live(
     if engine.mode == "mock":  # the mock ignores the data, so no preprocessing needed
         return await _run_and_publish(None, None)
 
+    cfg = engine.config
+    if engine.compact and not cfg["uses_audio"]:
+        # Video-only model trained on compact shards: Member 1's code and the audio are not needed.
+        if not frame_bytes:
+            raise HTTPException(422, "The model needs webcam frames")
+
+        def preprocess_compact():
+            images = [im for im in (features.decode_image(b) for b in frame_bytes) if im is not None]
+            if not images:
+                raise ValueError("None of the frames could be decoded as images")
+            video, face_fraction = features.compact_video_window(images, cfg["frames"], cfg["size"])
+            return video, features.silent_audio(), face_fraction
+
+        try:
+            video, audio_t, face_fraction = await run_in_threadpool(preprocess_compact)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        if face_fraction < features.MIN_VALID:
+            return {**hub.current, "face_fraction": round(face_fraction, 3), "skipped": True,
+                    "note": "No face in enough frames - window skipped, state unchanged", "timestamp": time.time()}
+        return await _run_and_publish(video, audio_t, {"face_fraction": round(face_fraction, 3)})
+
     if not features.PRE.found:
         raise HTTPException(503, f"Member 1's preprocessing is not available: {features.PRE.error}")
     if not frame_bytes or not audio_bytes:
@@ -172,19 +199,33 @@ async def predict_live(
 async def predict_window(window: UploadFile = File(..., description=".npz with 'video' and 'audio' arrays")):
     """Predict on ONE window already preprocessed by Member 1's ClipReader:
     video (3,16,112,112) and audio (1,80,200), normalised (a batch dim is optional).
+    For a compact model: video (3,8,64,64), uint8 0-255 (normalised here) or already
+    normalised floats; audio may be left out.
     An optional 'labels' array (Member 1's target order) is echoed back as ground_truth.
     Used by backend/replay_val_clips.py to drive the UI with real AVCAffe clips."""
+    cfg = engine.config
+    need_audio = not (engine.compact and not cfg["uses_audio"])
     try:
         with np.load(io.BytesIO(await window.read())) as z:
-            video = z["video"].astype(np.float32)
-            audio = z["audio"].astype(np.float32)
+            raw_video = z["video"]
+            video = raw_video.astype(np.float32)
+            if "audio" in z.files:
+                audio = z["audio"].astype(np.float32)
+            elif not need_audio:
+                audio = features.silent_audio()
+            else:
+                raise KeyError("audio")
             labels = z["labels"].tolist() if "labels" in z.files else None
     except Exception as exc:
         raise HTTPException(422, f"Expected an .npz with 'video' and 'audio' arrays ({exc})")
+    if engine.compact and raw_video.dtype == np.uint8:
+        video = (video / 255.0 - 0.5) / 0.5  # same normalisation as models/train_multimodal.py
     video = video[None] if video.ndim == 4 else video
     audio = audio[None] if audio.ndim == 3 else audio
-    if video.shape[1:] != (3, 16, 112, 112) or audio.shape[1:] != (1, 80, 200):
-        raise HTTPException(422, f"Expected video (3,16,112,112) and audio (1,80,200); "
+    vshape = (3, cfg["frames"], cfg["size"], cfg["size"])
+    if video.shape[1:] != vshape or audio.shape[1:] != (1, 80, 200):
+        sv = ",".join(map(str, vshape))
+        raise HTTPException(422, f"Expected video ({sv}) and audio (1,80,200); "
                                  f"got {video.shape[1:]} and {audio.shape[1:]}")
     extra = {}
     if labels is not None:
