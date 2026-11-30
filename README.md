@@ -30,8 +30,20 @@ webcam / mic ──► preprocessing ──► fusion model ──► 3 High/Low
 
 1. **Preprocessing** turns each clip into a face-crop video tensor and, when available, a log-mel audio tensor.
 2. **The fusion model** (`models/fusion_model.py`) runs a 3D-conv branch over the video and a 2D-conv branch over the audio, concatenates the two feature vectors, and outputs 3 logits.
-3. **Per-label thresholds** (tuned on validation data, saved in `thresholds.json`) turn probabilities into High/Low.
-4. **The backend** serves predictions to the frontend, which switches UI mode. A manual toggle (Normal / High Temporal Demand / Focus Mode) works without the model and serves as the backup demo.
+3. **Per-label thresholds** (tuned on validation data) turn probabilities into High/Low.
+4. **The backend** (`backend/`, FastAPI) receives live webcam frames from the browser every 2.5 s, crops the face, builds the same 8-frame 64×64 clip the model was trained on, and runs the model. It calibrates to each user's resting face, smooths the scores, and pushes the resulting state to the UI over a WebSocket.
+5. **The frontend** (`frontend/`, React + Tailwind) applies an adaptation policy per state. A manual toggle works without the model and serves as the backup demo.
+
+### Adaptation policy
+
+| Predicted state | UI mode | Side panels | Top-bar controls | Notifications | Video layout |
+|---|---|---|---|---|---|
+| Normal Load | Normal | Shown, chat open | All | Shown | Gallery |
+| High Temporal Demand | Quiet mode | Rail shown, chat collapsed | All | Held | Gallery |
+| High Mental Demand | Focus mode | Hidden | Camera, Mic, Share, Leave | Held | Speaker spotlight |
+| High Effort | Deep focus | Hidden | Camera, Mic, Share, Leave | Held | Active speaker only |
+
+Held notifications are summarised when the load returns to Normal. The policy lives in one table, `frontend/src/config.js`.
 
 ### Model
 
@@ -49,11 +61,13 @@ The original placeholder had 2,627 parameters, and its loss stayed at about 0.69
 ## Repository layout
 
 ```
-backend/            FastAPI server and the exported model (multimodal_model.pt)
+backend/            FastAPI server, live-input preprocessing, the exported model
+                    (multimodal_model.pt) and its settings (multimodal_model.json)
 frontend/           React + Tailwind Teams-style UI
 models/
   fusion_model.py       the fusion model
   train_multimodal.py   training, evaluation, threshold tuning, export
+  train_robust.py       lighting-robust, class-balanced retraining (the model the demo uses)
   baseline_rf.py        Random Forest baseline
   baseline_video_mlp.py video MLP baseline
   export_baseline_results.py
@@ -77,6 +91,37 @@ pip install -r requirements.txt
 ```
 
 Use a GPU build of PyTorch for training. The scripts pick CUDA automatically when it is available.
+
+## Running the demo
+
+Two terminals, from the repo root:
+
+```powershell
+# 1. backend  (http://127.0.0.1:8000/health shows "mode": "model" when the model loaded)
+uvicorn backend.app:app --reload --port 8000
+
+# 2. frontend (http://localhost:3000)
+cd frontend
+npm install
+npm run dev
+```
+
+In the **Adaptation controls** panel (drag it by its title bar; `D` hides it) choose **Auto (model)** and **Start live sensing**. Keep a relaxed, neutral face for about 10 s while it calibrates, then the bars show change from your own resting face. **Manual** mode (keys `1`-`4`) switches states without the model. Backend tests: `python -m pytest backend/tests -q`.
+
+### Live settings (`backend/multimodal_model.json`)
+
+Restart the backend after editing; each new live session recalibrates.
+
+| Key | What it does |
+|---|---|
+| `input_format`, `uses_audio` | Input the model expects (`compact`: 8 frames, 64×64, video only) |
+| `thresholds`, `apply_thresholds` | Tuned per-label cut-offs, shown as 50 %. Written by `train_robust.py`. With calibration on they cancel out |
+| `calibration_windows` | Readings that form the resting baseline (default 4, about 10 s) |
+| `calibration_rest_level` | What the resting face reads as (default 0.25) |
+| `calibration_gain` | How strongly changes from the resting face are magnified (default 2) |
+| `enter_high`, `exit_high` | Bar level that switches into a focus mode, and back to Normal |
+
+Pipeline per reading: model → thresholds → personal calibration → smoothing (moving average) → enter/exit hysteresis → the target with the highest High score picks the UI mode. If the face detector loses the face for a few frames (tilted head, hand on face), the last face position from the past 10 s is reused instead of dropping the reading.
 
 ## Data
 
@@ -123,6 +168,23 @@ What training does:
 
 If memory runs out, add `--max-clips 3000`.
 
+### Lighting-robust, class-balanced retraining (`models/train_robust.py`)
+
+Testing the first exported model on a live webcam showed it mostly predicted "High" for darker faces: the same clip went from 2 % to 70 % P(High) just by darkening it. `train_robust.py` keeps the same architecture (309,219 parameters, video only) and changes the training:
+
+- **Exposure normalisation inside the model:** each clip is standardised by its own mean and standard deviation, so overall brightness and contrast cannot change the prediction. Frames without a face are ignored.
+- **Photometric augmentation:** random brightness, contrast, gamma and colour shifts, flips and small shifts.
+- **Class balance:** about 71 % of training clips are High. Weighted random sampling (iterative proportional fitting across the three labels) makes every batch about 50/50 High/Low for each label.
+- **Thresholds and model selection by balanced accuracy** on the held-out participants, not F1 of High (which rewards always saying High).
+- A **brightness test** at the end (same validation clips at 50 %, 100 %, 150 % brightness, old vs new model) and export to `backend/multimodal_model.pt` + `.json` (the previous model is kept as `multimodal_model_previous.pt`).
+
+```powershell
+python models/train_robust.py --dummy                                    # 1-minute self-test
+python models/train_robust.py --data D:\dev\data\shards_scaled --epochs 20  # folder with train/ and val/
+```
+
+Results are saved in `results_robust/results.json`.
+
 ## Results
 
 | Model | Macro F1 (val) | Notes |
@@ -131,6 +193,16 @@ If memory runs out, add `--max-clips 3000`.
 | Random Forest | TODO | `models/baseline_rf.py` |
 | Video MLP | TODO | `models/baseline_video_mlp.py` |
 | Fusion model | TODO | `models/train_multimodal.py` |
+
+**Robust fusion model** (`models/train_robust.py`, `shards_scaled`: 3,908 train / 592 val clips, participant-disjoint):
+
+| Label | Balanced accuracy (val) | Predicted High / truly High |
+|---|---|---|
+| Mental Demand | 0.743 | 52 % / 61 % |
+| Effort | 0.797 | 60 % / 67 % |
+| Temporal Demand | not measurable | the validation split has no High clips |
+
+Brightness test (mean P(High), Mental Demand, same validation clips): earlier model 0.69 / 0.37 / 0.53 at 50 / 100 / 150 % brightness; robust model 0.29 / 0.28 / 0.30.
 
 Even the dataset authors' 40-70M-parameter models reached only about 60-65% on these tasks, so the goal is to clearly beat the majority-class baseline, not to reach high accuracy. Thresholds are tuned on the validation set, so the reported numbers are slightly optimistic.
 
@@ -146,7 +218,9 @@ feature/*  →  dev  →  main
 
 ## Status and known issues
 
-- The model has not yet been trained and evaluated on the full real dataset. Do not treat `backend/multimodal_model.pt` as a trained model until it beats the baseline.
+- `backend/multimodal_model.pt` is the robust model from `train_robust.py`, trained on `shards_scaled` (a subset of AVCAffe), not the full dataset.
+- Temporal Demand cannot be evaluated on the current validation split (no High clips).
+- Live webcam crops differ from the dataset's crops, which is why the UI calibrates to each user. The model's response to expressions is modest; `calibration_gain` magnifies it, along with noise.
 - If the compact shards have no audio, the video-only variant is used.
 - Input shapes must match between the backend and the model. Check them whenever the model changes.
 - If trained-from-scratch results stay near the majority baseline, the fallback plan is frozen pretrained features (`r3d_18` or similar) plus classical classifiers.
