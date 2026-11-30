@@ -1,17 +1,33 @@
+# Python
 .venv/
 venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+requirements-current-backup.txt
+
+# Node / frontend
+node_modules/
+frontend/dist/
+.env.local
+
+# Data and model weights (never committed, except the agreed files added with git add -f:
+# backend/multimodal_model.pt, results_fusion/, results_robust/results.json)
 data/
+processed_data/
 checkpoints/
 third_party/
-*.pt
-*.pth
-*.npy
-node_modules/
-processed_data/
-.ipynb_checkpoints/
-*.bak
-requirements-current-backup.txt
 .avcaffe/
 avcaffe/
+*.pt
+*.pt2
+*.pth
+*.npy
+*.npz
+*.bak
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
